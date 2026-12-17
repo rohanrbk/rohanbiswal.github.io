@@ -93,13 +93,18 @@ async function detectServer() {
 }
 
 function startMain(tries = 0) {
+  if (typeof Peer === 'undefined') { __diag('PeerJS library did not load'); return; }
+  try { const sp = Peer.util && Peer.util.supports; if (sp && !sp.data) __diag('This browser reports no WebRTC data support'); } catch {}
+  clearTimeout(startMain.t);
+  startMain.t = setTimeout(() => { if (!mainPeer || !mainPeer.open) __diag('Still not connected to the matchmaking server after 15s (' + (peerOpts.host || '0.peerjs.com') + ')'); }, 15000);
   mainPeer = new Peer(PREFIX + 'd-' + deviceId, peerOpts);
   mainPeer.on('open', () => { $('startStatus').textContent = ''; online(true); joinFromHash(); });
   mainPeer.on('connection', c => incoming(c, false));
   mainPeer.on('disconnected', () => { online(false); setTimeout(() => { try { mainPeer.disconnected && !mainPeer.destroyed && mainPeer.reconnect(); } catch {} }, 1500); });
   mainPeer.on('error', e => {
+    __diag('Server/peer error: ' + e.type + (e.message ? ' — ' + e.message : ''));
     if (e.type === 'unavailable-id' && tries < 6) { mainPeer.destroy(); $('startStatus').textContent = 'Starting…'; setTimeout(() => startMain(tries + 1), 2500); return; }
-    if (e.type === 'peer-unavailable') { $('startStatus').textContent = joining === 'room' ? 'No room with that code. Check the number.' : 'That device is offline. Open Beam on it and try again.'; joining = null; show('start'); return; }
+    if (e.type === 'peer-unavailable') { if (conn && !conn.open) { const c = conn; conn = null; try { c.close(); } catch {} } $('startStatus').textContent = joining === 'room' ? 'No room with that code. Check the number.' : 'That device is offline. Open Beam on it and try again.'; joining = null; show('start'); return; }
     if (e.type === 'unavailable-id') { $('startStatus').textContent = 'Beam is already open in another tab on this device.'; return; }
     online(false); $('startStatus').textContent = 'Connection problem (' + e.type + '). Check your internet.';
   });
@@ -120,7 +125,7 @@ function online(on) {
 
 function join(code) {
   if (!/^\d{6}$/.test(code)) { $('startStatus').textContent = 'Enter the 6-digit code'; return; }
-  if (!mainPeer || !mainPeer.open) { $('startStatus').textContent = 'Still starting, try again in a second'; return; }
+  if (!mainPeer || !mainPeer.open) { $('startStatus').textContent = 'Not connected to the server yet — see the red details under This device'; __diag('Join pressed but server connection is not open'); return; }
   $('startStatus').textContent = 'Connecting…'; joining = 'room';
   watch(attach(mainPeer.connect(PREFIX + 'r-' + code, { reliable: true, serialization: 'binary', metadata: { id: deviceId, name: myName } })));
 }
@@ -160,6 +165,7 @@ function createRoom(tries = 0) {
   });
   codePeer.on('connection', c => incoming(c, true));
   codePeer.on('error', e => {
+    __diag('Room error: ' + e.type + (e.message ? ' — ' + e.message : ''));
     if (e.type === 'unavailable-id' && tries < 5) { codePeer.destroy(); createRoom(tries + 1); }
     else $('startStatus').textContent = 'Could not create a room (' + e.type + ')';
   });

@@ -1,5 +1,5 @@
 // Offline app shell + Android "Share to Beam" target.
-const SHELL = 'beam-shell-v4';
+const SHELL = 'beam-shell-v5';
 const SHARED = 'beam-shared';
 const FILES = ['./', './index.html', './app.js', './peerjs.min.js', './qrcode.js', './config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 

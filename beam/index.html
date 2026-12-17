@@ -89,7 +89,7 @@ input,textarea{font:inherit;font-size:16px;width:100%;border-radius:12px;border:
       <input id="server" type="url" inputmode="url" placeholder="https://your-beam.onrender.com" autocomplete="off">
       <div class="meta" style="margin-top:6px">Leave empty to use the free public server.</div>
     </details>
-    <div class="status" id="netMode"></div></div>
+    <div class="status" id="netMode">○ Starting…</div><pre id="diag" class="meta hide" style="white-space:pre-wrap;color:var(--bad);font-size:12px;margin:8px 0 0"></pre></div>
   <div id="installCard" class="card hide"><h2>Install Beam</h2><div id="installText" class="meta"></div><button id="installBtn" class="hide" style="margin-top:10px">Install app</button></div>
 </section>
 
@@ -119,6 +119,11 @@ input,textarea{font:inherit;font-size:16px;width:100%;border-radius:12px;border:
 
 <div id="modal" class="modal hide"><div class="card"><div id="modalBody"></div><div id="modalActs" class="stack" style="margin-top:14px"></div></div></div>
 
+<script>
+window.__diag=function(m){try{var d=document.getElementById('diag');d.classList.remove('hide');d.textContent+=(new Date().toTimeString().slice(0,8))+' '+m+'\n';}catch(e){}};
+window.addEventListener('error',function(e){__diag('Error: '+(e.message||e.type)+(e.filename?' @'+e.filename.split('/').pop()+':'+e.lineno:''))},true);
+window.addEventListener('unhandledrejection',function(e){__diag('Rejected: '+(e.reason&&e.reason.message||e.reason))});
+</script>
 <script src="config.js"></script>
 <script src="peerjs.min.js"></script>
 <script src="qrcode.js"></script>
