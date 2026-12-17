@@ -2,7 +2,10 @@
 const $ = id => document.getElementById(id);
 const PREFIX = 'beam-share-v2-';
 const CHUNK = 64 * 1024;
-const ACK_EVERY = 512 * 1024;
+const ACK_EVERY = 1024 * 1024;
+const READ = 1024 * 1024;        // read files 1 MB at a time
+const HIGH = 8 * 1024 * 1024;    // keep up to 8 MB in flight
+const PROTO = 3;
 const BIG = 200 * 1024 * 1024; // above this, write to disk where the browser allows
 // native Android app (Capacitor) or plain browser
 const CAP = window.Capacitor;
@@ -133,7 +136,7 @@ function join(code) {
   if (!/^\d{6}$/.test(code)) { $('startStatus').textContent = 'Enter the 6-digit code'; return; }
   if (!mainPeer || !mainPeer.open) { $('startStatus').textContent = 'Not connected to the server yet — see the red details under This device'; __diag('Join pressed but server connection is not open'); return; }
   $('startStatus').textContent = 'Connecting…'; joining = 'room';
-  watch(attach(mainPeer.connect(PREFIX + 'r-' + code, { reliable: true, serialization: 'binary', metadata: { id: deviceId, name: myName } })));
+  watch(attach(mainPeer.connect(PREFIX + 'r-' + code, { reliable: true, serialization: 'raw', metadata: { id: deviceId, name: myName } })));
 }
 
 // Give up after 25s with a clear reason instead of spinning forever.
@@ -155,7 +158,7 @@ function watch(c) {
 function connectTo(id) {
   if (!mainPeer || !mainPeer.open) { $('startStatus').textContent = 'Still starting, try again in a second'; return; }
   $('startStatus').textContent = 'Connecting…'; joining = 'device';
-  watch(attach(mainPeer.connect(PREFIX + 'd-' + id, { reliable: true, serialization: 'binary', metadata: { id: deviceId, name: myName } })));
+  watch(attach(mainPeer.connect(PREFIX + 'd-' + id, { reliable: true, serialization: 'raw', metadata: { id: deviceId, name: myName } })));
 }
 
 function createRoom(tries = 0) {
@@ -179,7 +182,7 @@ function createRoom(tries = 0) {
 function closeRoom() { if (codePeer) { try { codePeer.destroy(); } catch {} codePeer = null; } }
 
 async function incoming(c, invited) {
-  if (conn) { c.on('open', () => { c.send({ t: 'busy' }); setTimeout(() => c.close(), 500); }); return; }
+  if (conn) { c.on('open', () => { tx(c, { t: 'busy' }); setTimeout(() => c.close(), 500); }); return; }
   const m = c.metadata || {};
   const isKnown = known.some(k => k.id === m.id);
   if (!invited && !isKnown) {
@@ -195,13 +198,14 @@ function attach(c) {
   c.on('open', () => {
     if (conn !== c) return;
     joining = null; if (codePeer) { try { codePeer.disconnect(); } catch {} } // free the code, keep this connection
-    c.send({ t: 'hello', id: deviceId, name: myName });
+    tx(c, { t: 'hello', v: PROTO, id: deviceId, name: myName });
+    linkType(c);
     $('dot').classList.remove('off'); $('peerLabel').textContent = 'Connected'; $('leave').textContent = 'Leave';
     show('room'); securityCode(c);
     keepAlive(true, 'Connected');
     flushPending();
   });
-  c.on('data', d => { if (conn === c) onData(d); });
+  c.on('data', d => { if (conn === c) onRaw(d); });
   const lost = () => {
     if (conn !== c) return;
     conn = null; keepAlive(false);
@@ -212,6 +216,31 @@ function attach(c) {
   };
   c.on('close', lost); c.on('error', lost);
   return c;
+}
+
+// Shows whether the phones talk directly or through a relay server (slower).
+function linkType(c) {
+  const el = $('linkType'); el.textContent = '';
+  let tries = 0;
+  const check = async () => {
+    if (conn !== c || !c.peerConnection) return;
+    try {
+      const st = await c.peerConnection.getStats(); let pair = null; const cand = {};
+      st.forEach(x => { if (x.type === 'local-candidate' || x.type === 'remote-candidate') cand[x.id] = x; });
+      st.forEach(x => { if (x.type === 'transport' && x.selectedCandidatePairId) pair = st.get(x.selectedCandidatePairId); });
+      if (!pair) st.forEach(x => { if (x.type === 'candidate-pair' && x.nominated && x.state === 'succeeded') pair = x; });
+      if (pair) {
+        const l = cand[pair.localCandidateId] || {}, r = cand[pair.remoteCandidateId] || {};
+        const relay = l.candidateType === 'relay' || r.candidateType === 'relay';
+        const local = l.candidateType === 'host' && r.candidateType === 'host';
+        el.textContent = relay ? 'Relayed through a server — slower. Use the same Wi-Fi for full speed.' : local ? 'Direct link on the same network — fastest' : 'Direct link over the internet';
+        el.style.color = relay ? 'var(--bad)' : 'var(--ok)';
+        return;
+      }
+    } catch {}
+    if (++tries < 10) setTimeout(check, 1000);
+  };
+  setTimeout(check, 800);
 }
 
 async function securityCode(c) {
@@ -235,6 +264,21 @@ function remember(r) {
 const out = {}, inc = {};
 let sendQueue = [], pumping = false;
 const received = [];
+
+const tx = (c, o) => c.send(JSON.stringify(o));
+let oldPeerWarned = false;
+function onRaw(d) {
+  if (typeof d === 'string') { let o; try { o = JSON.parse(d); } catch { return; } onData(o); return; }
+  if (d instanceof ArrayBuffer) { onBin(new Uint8Array(d)); return; }
+  if (ArrayBuffer.isView(d)) { onBin(new Uint8Array(d.buffer, d.byteOffset, d.byteLength)); return; }
+  if (d && typeof d === 'object' && !oldPeerWarned) { oldPeerWarned = true; $('peerLabel').textContent = 'The other device has an older Beam — update it to the latest version'; }
+}
+function onBin(u) {
+  if (u.byteLength < 4) return;
+  const n = new DataView(u.buffer, u.byteOffset, 4).getUint32(0);
+  const fid = byN[n]; if (fid) onChunk(fid, u.subarray(4));
+}
+const byN = {}; let nextN = 1;
 
 function onData(d) {
   if (!d || typeof d !== 'object') return;
@@ -274,16 +318,17 @@ function offerFiles(files) {
     const o = out[fid] = { fid, file, state: 'waiting', ...ui };
     o.meta.textContent = size(file.size) + ' · waiting for the other device to accept';
     btn(o.acts, 'Cancel', () => cancelOut(o, true), true);
-    fids.push(fid); list.push({ fid, name: file.name, size: file.size, type: file.type });
+    o.n = nextN++;
+    fids.push(fid); list.push({ fid, n: o.n, name: file.name, size: file.size, type: file.type });
   }
-  conn.send({ t: 'offer', files: list });
+  tx(conn, { t: 'offer', files: list });
 }
 
 function cancelOut(o, tell) {
   if (['done', 'cancelled', 'declined'].includes(o.state)) return;
   if (o.state === 'sending') busy(-1);
   o.state = 'cancelled'; o.meta.textContent = 'Cancelled'; o.bar.classList.add('fail'); o.acts.innerHTML = '';
-  if (tell && conn) conn.send({ t: 'cancel', fid: o.fid });
+  if (tell && conn) tx(conn, { t: 'cancel', fid: o.fid });
 }
 function failOut(o) {
   if (o.state === 'sending') busy(-1);
@@ -298,16 +343,22 @@ async function pump() {
     if (!o || o.state !== 'queued') continue;
     o.state = 'sending'; o.t0 = performance.now(); o.delivered = 0; busy(1);
     o.acts.innerHTML = ''; btn(o.acts, 'Cancel', () => cancelOut(o, true), true);
-    const c = conn;
-    for (let off = 0; off < o.file.size; off += CHUNK) {
+    const c = conn, dc = c.dataChannel;
+    if (dc) dc.bufferedAmountLowThreshold = HIGH / 4;
+    const room = () => new Promise(r => { if (!dc || dc.bufferedAmount < HIGH) return r(); const done = () => { dc.removeEventListener('bufferedamountlow', done); r(); }; dc.addEventListener('bufferedamountlow', done); setTimeout(done, 250); });
+    const body = CHUNK - 4;
+    outer: for (let off = 0; off < o.file.size; off += READ) {
       if (o.state !== 'sending' || conn !== c) break;
-      const b = await o.file.slice(off, off + CHUNK).arrayBuffer();
-      const dc = c.dataChannel;
-      while (dc && dc.bufferedAmount > 2 * 1024 * 1024 && o.state === 'sending' && conn === c) await new Promise(r => setTimeout(r, 20));
-      if (o.state !== 'sending' || conn !== c) break;
-      c.send({ t: 'c', fid: o.fid, b });
+      const big = new Uint8Array(await o.file.slice(off, off + READ).arrayBuffer());
+      for (let i = 0; i < big.length; i += body) {
+        while (dc && dc.bufferedAmount >= HIGH) { await room(); if (o.state !== 'sending' || conn !== c) break outer; }
+        const part = big.subarray(i, i + body);
+        const pkt = new Uint8Array(part.length + 4);
+        new DataView(pkt.buffer).setUint32(0, o.n); pkt.set(part, 4);
+        c.send(pkt.buffer);
+      }
     }
-    if (o.state === 'sending' && conn === c) c.send({ t: 'end', fid: o.fid });
+    if (o.state === 'sending' && conn === c) tx(c, { t: 'end', fid: o.fid });
   }
   pumping = false;
 }
@@ -324,7 +375,7 @@ function onAck(d) {
 
 // receiving
 async function onOffer(d) {
-  const files = (d.files || []).slice(0, 500).map(f => ({ fid: String(f.fid), name: String(f.name || 'file').replace(/[\\/]/g, '_').slice(0, 200), size: Math.max(0, +f.size || 0), type: String(f.type || '') }));
+  const files = (d.files || []).slice(0, 500).map(f => ({ fid: String(f.fid), n: f.n >>> 0, name: String(f.name || 'file').replace(/[\\/]/g, '_').slice(0, 200), size: Math.max(0, +f.size || 0), type: String(f.type || '') }));
   const total = files.reduce((a, f) => a + f.size, 0);
   const who = remote ? remote.name : 'The other device';
   const k = remote && known.find(x => x.id === remote.id);
@@ -344,31 +395,31 @@ async function onOffer(d) {
   const group = { left: files.length, n: files.length, who };
   if (ok) for (const f of files) {
     const ui = addRow('recv', f.name, f.size, f.type);
+    byN[f.n] = f.fid;
     const r = inc[f.fid] = { info: f, group, parts: [], got: 0, lastAck: 0, finished: false, writer: null, chain: Promise.resolve(), ...ui };
     r.metaEl = ui.meta; r.metaEl.textContent = size(f.size) + ' · waiting';
-    btn(r.acts, 'Cancel', () => { if (conn) conn.send({ t: 'cancel', fid: f.fid }); failIn(r, 'Cancelled'); }, true);
+    btn(r.acts, 'Cancel', () => { if (conn) tx(conn, { t: 'cancel', fid: f.fid }); failIn(r, 'Cancelled'); }, true);
     if (native) { try { r.writer = await nativeWriter(f); } catch { r.writer = null; } }
     else if (dir) { try { const h = await dir.getFileHandle(f.name, { create: true }); r.writer = await h.createWritable(); } catch { r.writer = null; } }
     busy(1); r.counted = true;
   }
-  conn.send({ t: 'answer', ok, fids: files.map(f => f.fid) });
+  tx(conn, { t: 'answer', ok, fids: files.map(f => f.fid) });
 }
 
-function onChunk(d) {
-  const r = inc[d.fid]; if (!r || r.finished) return;
-  const b = d.b instanceof ArrayBuffer ? d.b : (d.b && d.b.buffer) ? d.b : null; if (!b) return;
+function onChunk(fid, b) {
+  const r = inc[fid]; if (!r || r.finished) return;
   if (r.writer) { const w = r.writer; r.chain = r.chain.then(() => w.write(b)); if (w.native && r.info.size < 15e6 && w.type.startsWith('image/')) r.parts.push(b); } else r.parts.push(b);
   r.got += b.byteLength;
   r.fill.style.width = (r.info.size ? 100 * r.got / r.info.size : 100) + '%';
   r.metaEl.textContent = size(r.got) + ' of ' + size(r.info.size);
-  if (r.got - r.lastAck >= ACK_EVERY && conn) { r.lastAck = r.got; conn.send({ t: 'ack', fid: d.fid, got: r.got }); }
+  if (r.got - r.lastAck >= ACK_EVERY && conn) { r.lastAck = r.got; tx(conn, { t: 'ack', fid, got: r.got }); }
 }
 
 async function onEnd(d) {
   const r = inc[d.fid]; if (!r || r.finished) return;
   r.finished = true; if (r.counted) { busy(-1); r.counted = false; }
   r.acts.innerHTML = ''; r.bar.classList.add('done'); r.fill.style.width = '100%';
-  if (conn) conn.send({ t: 'ack', fid: d.fid, got: r.got, done: true });
+  if (conn) tx(conn, { t: 'ack', fid: d.fid, got: r.got, done: true });
   if (r.writer) {
     try {
       await r.chain; const uri = await r.writer.close();
@@ -414,7 +465,7 @@ async function saveFiles(files) {
 function sendText(s) {
   s = s.trim(); if (!s) return;
   if (!conn || !conn.open) { pending.text = s; showPending(); return; }
-  conn.send({ t: 'text', s: s.slice(0, 100000) }); addText('sent', s);
+  tx(conn, { t: 'text', s: s.slice(0, 100000) }); addText('sent', s);
 }
 function addText(list, s) {
   const box = $(list); const e = box.querySelector('.empty'); if (e) e.remove();
@@ -513,14 +564,19 @@ $('leave').onclick = () => {
 const MIME = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic', heif: 'image/heif', dng: 'image/x-adobe-dng', mp4: 'video/mp4', mov: 'video/quicktime', m4v: 'video/mp4', '3gp': 'video/3gpp', webm: 'video/webm', mkv: 'video/x-matroska' };
 const typeOf = f => f.type || MIME[(f.name.split('.').pop() || '').toLowerCase()] || 'application/octet-stream';
 function b64(buf) {
-  const u = new Uint8Array(buf); let s = '';
+  const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf); let s = '';
   for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
   return btoa(s);
 }
 async function nativeWriter(f) {
   const type = typeOf(f);
   const { handle } = await NB.saveStart({ name: f.name, type });
-  return { native: true, type, write: b => NB.saveChunk({ handle, data: b64(b) }), close: async () => (await NB.saveEnd({ handle })).uri, abort: () => NB.saveAbort({ handle }) };
+  let pend = [], size = 0;
+  const flush = () => { if (!size) return Promise.resolve(); const all = new Uint8Array(size); let o = 0; for (const p of pend) { all.set(p, o); o += p.length; } pend = []; size = 0; return NB.saveChunk({ handle, data: b64(all) }); };
+  return { native: true, type,
+    write: b => { pend.push(b); size += b.length; return size >= 1024 * 1024 ? flush() : Promise.resolve(); },
+    close: async () => { await flush(); return (await NB.saveEnd({ handle })).uri; },
+    abort: () => { pend = []; size = 0; return NB.saveAbort({ handle }); } };
 }
 function keepAlive(on, text) { if (NB) NB.keepAlive({ on, text: text || 'Connected' }).catch(() => {}); }
 let noteId = 1;
