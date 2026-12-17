@@ -81,6 +81,8 @@ input,textarea{font:inherit;font-size:16px;width:100%;border-radius:12px;border:
     <div class="row"><input id="codeIn" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="off" aria-label="Room code"><button id="join" class="alt sm" style="min-height:52px">Join</button></div>
     <div id="startStatus" class="status"></div>
   </div>
+  <div id="wifiCard" class="card hide"><h2>Phones on this Wi-Fi</h2><div id="wifi"><div class="empty">Looking… Open Beam on the other Android phone on the same Wi-Fi. Transfers go straight between the phones at full Wi-Fi speed — no internet needed.</div></div></div>
+  <div id="localCard" class="card hide"><h2>Wi-Fi transfers</h2><div id="local"></div></div>
   <div id="nearbyCard" class="card hide"><h2>Nearby on this Wi-Fi</h2><div id="nearby"></div></div>
   <div class="card"><h2>My devices</h2><div id="known"><div class="empty">Devices you connect to are remembered here, so next time it's one tap.</div></div></div>
   <div class="card"><h2>This device</h2><input id="myName" maxlength="40" aria-label="Device name">

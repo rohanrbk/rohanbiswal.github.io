@@ -14,7 +14,7 @@ const native = !!(CAP && CAP.isNativePlatform && CAP.isNativePlatform());
 const plugin = name => typeof CAP.registerPlugin === 'function' ? CAP.registerPlugin(name) : new Proxy({}, {
   get: (_, m) => m === 'addListener'
     ? (ev, cb) => Promise.resolve(CAP.addListener(name, ev, cb))
-    : (opts) => CAP.nativePromise(name, m, opts || {})
+    : (opts) => { try { return Promise.resolve(CAP.nativePromise(name, m, opts || {})); } catch (e) { return Promise.reject(e); } }
 });
 const NB = native ? plugin('Beam') : null;
 const LN = native ? plugin('LocalNotifications') : null;
@@ -479,11 +479,11 @@ function addText(list, s) {
 function renderKnown() {
   const box = $('known');
   if (!known.length) { box.innerHTML = '<div class="empty">Devices you connect to are remembered here, so next time it\'s one tap.</div>'; return; }
-  box.innerHTML = known.map((k, i) => '<div class="dev"><span class="nm">' + esc(k.name) + '</span><label><input type="checkbox" data-auto="' + i + '"' + (k.auto ? ' checked' : '') + '> auto-accept</label><button class="sm" data-go="' + i + '">Connect</button><button class="sm alt" data-del="' + i + '" aria-label="Forget ' + esc(k.name) + '">✕</button></div>').join('');
+  box.innerHTML = known.map((k, i) => '<div class="dev"><span class="nm">' + esc(k.name) + (localPeers[k.id] ? ' <span class="meta" style="color:var(--ok)">· on this Wi-Fi</span>' : '') + '</span><label><input type="checkbox" data-auto="' + i + '"' + (k.auto ? ' checked' : '') + '> auto-accept</label><button class="sm" data-go="' + i + '">Connect</button><button class="sm alt" data-del="' + i + '" aria-label="Forget ' + esc(k.name) + '">✕</button></div>').join('');
 }
 $('known').addEventListener('click', e => {
   const t = e.target;
-  if (t.dataset.go) connectTo(known[+t.dataset.go].id);
+  if (t.dataset.go) { const k = known[+t.dataset.go]; if (localPeers[k.id]) openLocalSend(k.id); else connectTo(k.id); }
   if (t.dataset.del) { known.splice(+t.dataset.del, 1); store.set('known', known); renderKnown(); }
 });
 $('known').addEventListener('change', e => { const t = e.target; if (t.dataset.auto) { known[+t.dataset.auto].auto = t.checked; store.set('known', known); } });
@@ -535,7 +535,7 @@ if (!native && 'serviceWorker' in navigator && (location.protocol === 'https:' |
 
 // ---------- UI wiring ----------
 $('myName').value = myName;
-$('myName').addEventListener('change', () => { myName = $('myName').value.trim().slice(0, 40) || guessName(); $('myName').value = myName; store.set('name', myName); });
+$('myName').addEventListener('change', () => { myName = $('myName').value.trim().slice(0, 40) || guessName(); $('myName').value = myName; store.set('name', myName); if (NB) NB.startLocal({ id: deviceId, name: myName }).catch(() => {}); });
 $('create').onclick = () => createRoom();
 $('join').onclick = () => join($('codeIn').value.trim());
 $('codeIn').addEventListener('keydown', e => { if (e.key === 'Enter') join($('codeIn').value.trim()); });
@@ -586,7 +586,8 @@ function notify(title, body) {
 }
 function flushPending() {
   if (!conn || !conn.open || (!pending.files.length && !pending.text)) return;
-  const f = pending.files, t = pending.text; pending = { files: [], text: '' };
+  const f = pending.files, t = pending.text, hadPaths = pending.paths && pending.paths.length; pending = { files: [], text: '' };
+  if (hadPaths && NB) NB.clearShared().catch(() => {});
   $('sharedBanner').classList.add('hide');
   if (f.length) offerFiles(f); if (t) sendText(t);
 }
@@ -596,11 +597,108 @@ async function takeShared(d) {
     try { const blob = await (await fetch(CAP.convertFileSrc(f.path))).blob(); pending.files.push(new File([blob], f.name, { type: f.type || blob.type })); } catch {}
   }
   if (d.text) pending.text = d.text;
-  if ((d.files || []).length) NB.clearShared().catch(() => {});
+  if ((d.files || []).length) pending.paths = d.files.slice();
   if (conn && conn.open) flushPending(); else { showPending(); if (!$('start').classList.contains('hide')) $('startStatus').textContent = 'Connect to a device to send.'; }
 }
+// ---------- same-Wi-Fi mode (Android to Android) ----------
+const localPeers = {};
+const localRows = {};
+let localActive = 0, lastOfferFrom = '';
+function renderLocalPeers(list) {
+  for (const k of Object.keys(localPeers)) delete localPeers[k];
+  for (const p of list || []) if (p && /^[a-z0-9]{4,20}$/.test(p.id)) localPeers[p.id] = { id: p.id, name: String(p.name || 'Android phone').slice(0, 40) };
+  const arr = Object.values(localPeers);
+  $('wifi').innerHTML = arr.length
+    ? arr.map(p => '<div class="dev"><span class="nm">' + esc(p.name) + '</span><button class="sm" data-send="' + esc(p.id) + '">Send</button></div>').join('')
+    : '<div class="empty">Looking… Open Beam on the other Android phone on the same Wi-Fi. Transfers go straight between the phones at full Wi-Fi speed — no internet needed.</div>';
+  renderKnown();
+}
+$('wifi').addEventListener('click', e => { const id = e.target.dataset.send; if (id) openLocalSend(id); });
+
+async function openLocalSend(id) {
+  const p = localPeers[id]; if (!p) return;
+  const n = (pending.paths || []).length;
+  const choice = await modal('<h2>Send to ' + esc(p.name) + '</h2><div class="meta">Over this Wi-Fi, straight to their Gallery.</div>',
+    (n ? [['Send the ' + n + ' shared item' + (n > 1 ? 's' : ''), 'shared']] : []).concat([['Photos & videos', 'media'], ['Other files', 'files', 'alt'], ['Cancel', null, 'alt']]));
+  if (!choice) return;
+  remember({ id: p.id, name: p.name });
+  try {
+    const r = choice === 'shared'
+      ? await NB.sendLocal({ to: id, paths: pending.paths })
+      : await NB.sendLocal({ to: id, kind: choice });
+    if (choice === 'shared' && r && r.count) { pending = { files: [], text: '' }; $('sharedBanner').classList.add('hide'); }
+  } catch (e) { __diag('Wi-Fi send: ' + (e && e.message || e)); }
+}
+
+async function localOffer(d) {
+  const files = (d.files || []).slice(0, 1000);
+  const who = String(d.fromName || 'A phone').slice(0, 40), id = String(d.fromId || '');
+  lastOfferFrom = who;
+  const k = known.find(x => x.id === id);
+  let ok = !!(k && k.auto);
+  if (!ok) {
+    notify(who + ' wants to send ' + files.length + ' file' + (files.length > 1 ? 's' : ''), 'Open Beam to accept');
+    const total = files.reduce((a, f) => a + (+f.size || 0), 0);
+    const list = files.slice(0, 50).map(f => '<li>' + esc(f.name) + ' <span class="meta">' + size(+f.size || 0) + '</span></li>').join('') + (files.length > 50 ? '<li>…and ' + (files.length - 50) + ' more</li>' : '');
+    const ans = await modal('<h2>' + esc(who) + ' wants to send ' + files.length + ' file' + (files.length > 1 ? 's' : '') + '</h2><div class="meta">' + size(total) + ' over this Wi-Fi</div><ul>' + list + '</ul>' +
+      (/^[a-z0-9]{4,20}$/.test(id) ? '<label class="meta" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="alwaysOk" style="width:auto"> Always accept from ' + esc(who) + '</label>' : ''),
+      [['Accept', 'yes'], ['Decline', 'no', 'alt']]);
+    ok = ans === 'yes';
+    if (ok && /^[a-z0-9]{4,20}$/.test(id)) {
+      remember({ id, name: who });
+      const al = $('alwaysOk'); if (al && al.checked) { const kk = known.find(x => x.id === id); if (kk) { kk.auto = true; store.set('known', known); renderKnown(); } }
+    }
+  }
+  NB.answerOffer({ req: d.req, ok }).catch(() => {});
+}
+
+function localProgress(d) {
+  const key = d.xfer + '/' + d.i;
+  let r = localRows[key];
+  if (!r) {
+    $('localCard').classList.remove('hide');
+    const ui = addRow('local', (d.dir === 'out' ? '↑ ' : '↓ ') + d.name, d.size, d.type);
+    r = localRows[key] = { ...ui, t0: performance.now(), done: false, dir: d.dir, xfer: d.xfer };
+    localActive++; keepAlive(true, d.dir === 'out' ? 'Sending over Wi-Fi' : 'Receiving over Wi-Fi');
+    btn(r.acts, 'Cancel', () => NB.cancelLocal({ xfer: d.xfer }).catch(() => {}), true);
+  }
+  if (r.done) return;
+  const pct = d.size ? 100 * d.got / d.size : (d.done ? 100 : 0);
+  r.fill.style.width = pct + '%';
+  if (!d.done) {
+    const secs = (performance.now() - r.t0) / 1000, rate = d.got / Math.max(secs, 0.001);
+    r.meta.textContent = size(d.got) + ' of ' + size(d.size) + ' · ' + size(rate) + '/s' + (rate > 0 ? ' · ' + dur((d.size - d.got) / rate) + ' left' : '');
+    return;
+  }
+  r.done = true; r.acts.innerHTML = '';
+  localActive = Math.max(0, localActive - 1);
+  if (!localActive && !conn) keepAlive(false);
+  if (d.error) { r.bar.classList.add('fail'); r.meta.textContent = d.error === 'declined' ? 'Declined' : d.error === 'cancelled' ? 'Cancelled' : 'Not sent — ' + d.error; return; }
+  r.bar.classList.add('done');
+  const secs = (performance.now() - r.t0) / 1000;
+  r.meta.textContent = size(d.size) + (d.dir === 'out' ? ' · delivered ✓' : ' · saved ✓') + (secs > 0.5 ? ' · ' + size(d.size / secs) + '/s' : '');
+  if (d.dir === 'in') {
+    ding();
+    const left = Object.values(localRows).filter(x => x.dir === 'in' && x.xfer === d.xfer && !x.done).length;
+    if (!left) notify('Received files from ' + (lastOfferFrom || 'a phone'), 'Saved to your Gallery');
+  }
+}
+
+function localSaved(d) {
+  const r = localRows[d.xfer + '/' + d.i]; if (!r) return;
+  const media = /^(image|video)\//.test(d.type || '');
+  r.meta.textContent += media ? ' to Gallery (Beam album)' : ' to Downloads/Beam';
+  btn(r.acts, 'Open', () => NB.open({ uri: d.uri, type: d.type }).catch(() => {}), true);
+}
+
 if (native) {
   document.documentElement.classList.add('native');
+  $('wifiCard').classList.remove('hide');
+  NB.addListener('peers', d => renderLocalPeers(d && d.peers));
+  NB.addListener('offer', localOffer);
+  NB.addListener('progress', localProgress);
+  NB.addListener('saved', localSaved);
+  NB.startLocal({ id: deviceId, name: myName }).catch(e => __diag('Wi-Fi mode: ' + (e && e.message || e)));
   NB.addListener('shared', takeShared);
   NB.getShared().then(takeShared).catch(() => {});
   LN.requestPermissions().catch(() => {});
