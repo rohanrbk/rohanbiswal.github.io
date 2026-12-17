@@ -7,8 +7,14 @@ const BIG = 200 * 1024 * 1024; // above this, write to disk where the browser al
 // native Android app (Capacitor) or plain browser
 const CAP = window.Capacitor;
 const native = !!(CAP && CAP.isNativePlatform && CAP.isNativePlatform());
-const NB = native ? CAP.registerPlugin('Beam') : null;
-const LN = native ? CAP.registerPlugin('LocalNotifications') : null;
+// The app has no bundler, so call native plugins through the bridge directly.
+const plugin = name => typeof CAP.registerPlugin === 'function' ? CAP.registerPlugin(name) : new Proxy({}, {
+  get: (_, m) => m === 'addListener'
+    ? (ev, cb) => Promise.resolve(CAP.addListener(name, ev, cb))
+    : (opts) => CAP.nativePromise(name, m, opts || {})
+});
+const NB = native ? plugin('Beam') : null;
+const LN = native ? plugin('LocalNotifications') : null;
 const EMOJI = ['🐶','🐱','🦊','🐼','🐸','🐵','🦁','🐯','🐨','🐷','🐙','🦋','🐢','🐬','🦉','🐝','🍎','🍋','🍉','🍇','🍓','🍒','🥝','🍍','🥕','🌽','🍄','🌵','🌻','🌙','⭐','🔥','⚡','❄️','🌈','☂️','🎈','🎁','🎸','🎲','🚀','✈️','🚲','⛵','🏠','🔑','💡','📚','✏️','📷','⏰','🧲','🧩','🎯','🏀','⚽','🎾','🍩','🍕','🍔','🧁','☕','🥨','🦄'];
 
 // ---------- storage ----------
