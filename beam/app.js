@@ -657,7 +657,7 @@ function localProgress(d) {
   let r = localRows[key];
   if (!r) {
     $('localCard').classList.remove('hide');
-    const ui = addRow('local', (d.dir === 'out' ? '↑ ' : '↓ ') + d.name, d.size, d.type);
+    const ui = addRow('local', (d.dir === 'out' ? '↑\u00a0' : '↓\u00a0') + d.name, d.size, d.type);
     r = localRows[key] = { ...ui, t0: performance.now(), done: false, dir: d.dir, xfer: d.xfer };
     localActive++; keepAlive(true, d.dir === 'out' ? 'Sending over Wi-Fi' : 'Receiving over Wi-Fi');
     btn(r.acts, 'Cancel', () => NB.cancelLocal({ xfer: d.xfer }).catch(() => {}), true);
@@ -685,7 +685,7 @@ function localProgress(d) {
 }
 
 function localSaved(d) {
-  const r = localRows[d.xfer + '/' + d.i]; if (!r) return;
+  const r = localRows[d.xfer + '/' + d.i]; if (!r || r.saved) return; r.saved = true;
   const media = /^(image|video)\//.test(d.type || '');
   r.meta.textContent += media ? ' to Gallery (Beam album)' : ' to Downloads/Beam';
   btn(r.acts, 'Open', () => NB.open({ uri: d.uri, type: d.type }).catch(() => {}), true);
