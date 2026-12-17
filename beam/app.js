@@ -35,6 +35,10 @@ const apiUrl = p => SERVER ? SERVER + '/' + p : p;
 const linkBase = () => native ? (SERVER ? SERVER + '/' : null) : location.origin + location.pathname;
 
 // ---------- helpers ----------
+const AVC = ['#ff4f00', '#7c5cff', '#00a3a3', '#e0458b', '#2f7df6', '#16a34a', '#d97706', '#0ea5e9'];
+const avColor = id => { let h = 0; for (const c of String(id)) h = (h * 31 + c.charCodeAt(0)) >>> 0; return AVC[h % AVC.length]; };
+const initial = n => (String(n || '?').trim()[0] || '?').toUpperCase();
+const avatar = (id, name) => '<span class="av" style="background:' + avColor(id) + '">' + esc(initial(name)) + '</span>';
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const size = b => b < 1e3 ? b + ' B' : b < 1e6 ? (b / 1e3).toFixed(0) + ' KB' : b < 1e9 ? (b / 1e6).toFixed(1) + ' MB' : (b / 1e9).toFixed(2) + ' GB';
 const dur = s => !isFinite(s) ? '' : s < 60 ? Math.ceil(s) + 's' : Math.floor(s / 60) + 'm ' + Math.ceil(s % 60) + 's';
@@ -127,6 +131,7 @@ function joinFromHash() {
 window.addEventListener('hashchange', () => { if (mainPeer && mainPeer.open) joinFromHash(); });
 
 function online(on) {
+  $('meDot').classList.toggle('off', !on);
   const base = serverMode ? 'your Beam server' : 'the free public server';
   $('netMode').textContent = (on ? '● Online via ' : '○ Not connected to ') + base;
   $('netMode').style.color = on ? 'var(--ok)' : 'var(--bad)';
@@ -166,7 +171,7 @@ function createRoom(tries = 0) {
   $('startStatus').textContent = 'Creating room…';
   codePeer = new Peer(PREFIX + 'r-' + code, peerOpts);
   codePeer.on('open', () => {
-    $('codeOut').textContent = code;
+    $('codeOut').innerHTML = code.split('').map((d, i) => '<span style="animation-delay:' + (i * 0.07) + 's">' + d + '</span>').join('');
     const base = linkBase();
     $('qr').classList.toggle('hide', !base); $('copyLink').classList.toggle('hide', !base);
     if (base) { try { const q = qrcode(0, 'M'); q.addData(base + '#' + code); q.make(); $('qr').innerHTML = q.createSvgTag({ scalable: true, margin: 2 }); } catch { $('qr').classList.add('hide'); } }
@@ -200,7 +205,8 @@ function attach(c) {
     joining = null; if (codePeer) { try { codePeer.disconnect(); } catch {} } // free the code, keep this connection
     tx(c, { t: 'hello', v: PROTO, id: deviceId, name: myName });
     linkType(c);
-    $('dot').classList.remove('off'); $('peerLabel').textContent = 'Connected'; $('leave').textContent = 'Leave';
+    $('dot').classList.remove('off'); $('peerLabel').textContent = 'Connected'; $('beamLink').classList.remove('off');
+    $('avMe').textContent = initial(myName); $('avMe').style.background = avColor(deviceId); $('avThem').textContent = '?'; $('avThem').style.background = 'var(--mut)'; $('leave').textContent = 'Leave';
     show('room'); securityCode(c);
     keepAlive(true, 'Connected');
     flushPending();
@@ -210,7 +216,7 @@ function attach(c) {
     if (conn !== c) return;
     conn = null; keepAlive(false);
     if ($('room').classList.contains('hide')) { if (joining) $('startStatus').textContent = 'Could not connect.'; joining = null; return; }
-    $('dot').classList.add('off'); $('peerLabel').textContent = (remote ? remote.name : 'The other device') + ' disconnected'; $('leave').textContent = 'Back';
+    $('dot').classList.add('off'); $('beamLink').classList.add('off'); $('peerLabel').textContent = (remote ? remote.name : 'The other device') + ' disconnected'; $('leave').textContent = 'Back';
     for (const o of Object.values(out)) if (o.state === 'sending' || o.state === 'waiting') failOut(o);
     for (const f of Object.values(inc)) if (!f.finished) failIn(f, 'Connection lost');
   };
@@ -283,7 +289,8 @@ const byN = {}; let nextN = 1;
 function onData(d) {
   if (!d || typeof d !== 'object') return;
   switch (d.t) {
-    case 'hello': remote = { id: String(d.id).slice(0, 20), name: String(d.name || 'Device').slice(0, 40) }; $('peerLabel').textContent = 'Connected to ' + remote.name; remember(remote); keepAlive(true, 'Connected to ' + remote.name); break;
+    case 'hello': remote = { id: String(d.id).slice(0, 20), name: String(d.name || 'Device').slice(0, 40) }; $('peerLabel').textContent = 'Connected to ' + remote.name;
+      $('avThem').textContent = initial(remote.name); $('avThem').style.background = avColor(remote.id); remember(remote); keepAlive(true, 'Connected to ' + remote.name); break;
     case 'busy': $('startStatus').textContent = 'That device is busy with another connection.'; break;
     case 'offer': onOffer(d); break;
     case 'answer': for (const fid of d.fids || []) { const o = out[fid]; if (!o) continue; if (d.ok) { o.state = 'queued'; o.meta.textContent = 'Starting…'; sendQueue.push(fid); } else { o.state = 'declined'; o.meta.textContent = 'Declined'; o.bar.classList.add('fail'); } } pump(); break;
@@ -479,7 +486,7 @@ function addText(list, s) {
 function renderKnown() {
   const box = $('known');
   if (!known.length) { box.innerHTML = '<div class="empty">Devices you connect to are remembered here, so next time it\'s one tap.</div>'; return; }
-  box.innerHTML = known.map((k, i) => '<div class="dev"><span class="nm">' + esc(k.name) + (localPeers[k.id] ? ' <span class="meta" style="color:var(--ok)">· on this Wi-Fi</span>' : '') + '</span><label><input type="checkbox" data-auto="' + i + '"' + (k.auto ? ' checked' : '') + '> auto-accept</label><button class="sm" data-go="' + i + '">Connect</button><button class="sm alt" data-del="' + i + '" aria-label="Forget ' + esc(k.name) + '">✕</button></div>').join('');
+  box.innerHTML = known.map((k, i) => '<div class="dev"><span class="nm">' + avatar(k.id, k.name) + '<span>' + esc(k.name) + (localPeers[k.id] ? '<br><span class="meta" style="color:var(--ok)">● on this Wi-Fi</span>' : '') + '</span></span><label><input type="checkbox" data-auto="' + i + '"' + (k.auto ? ' checked' : '') + '> auto-accept</label><button class="sm" data-go="' + i + '">Connect</button><button class="sm alt" data-del="' + i + '" aria-label="Forget ' + esc(k.name) + '">✕</button></div>').join('');
 }
 $('known').addEventListener('click', e => {
   const t = e.target;
@@ -496,7 +503,7 @@ async function pollNearby() {
     const r = await fetch(apiUrl('api/hello'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: deviceId, name: myName }) });
     const j = await r.json(); const list = (j.nearby || []);
     $('nearbyCard').classList.toggle('hide', !list.length);
-    $('nearby').innerHTML = list.map(n => '<div class="dev"><span class="nm">' + esc(n.name) + '</span><button class="sm" data-id="' + esc(n.id) + '">Connect</button></div>').join('');
+    $('nearby').innerHTML = list.map(n => '<div class="dev"><span class="nm">' + avatar(n.id, n.name) + esc(n.name) + '</span><button class="sm" data-id="' + esc(n.id) + '">Connect</button></div>').join('');
   } catch {}
   nearbyTimer = setTimeout(pollNearby, 4000);
 }
@@ -534,8 +541,8 @@ if (!native && !standalone && /iPhone|iPad/.test(navigator.userAgent)) { $('inst
 if (!native && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
 
 // ---------- UI wiring ----------
-$('myName').value = myName;
-$('myName').addEventListener('change', () => { myName = $('myName').value.trim().slice(0, 40) || guessName(); $('myName').value = myName; store.set('name', myName); if (NB) NB.startLocal({ id: deviceId, name: myName }).catch(() => {}); });
+$('myName').value = myName; $('meName').textContent = myName;
+$('myName').addEventListener('change', () => { myName = $('myName').value.trim().slice(0, 40) || guessName(); $('myName').value = myName; $('meName').textContent = myName; store.set('name', myName); if (NB) NB.startLocal({ id: deviceId, name: myName }).catch(() => {}); });
 $('create').onclick = () => createRoom();
 $('join').onclick = () => join($('codeIn').value.trim());
 $('codeIn').addEventListener('keydown', e => { if (e.key === 'Enter') join($('codeIn').value.trim()); });
@@ -608,12 +615,17 @@ function renderLocalPeers(list) {
   for (const k of Object.keys(localPeers)) delete localPeers[k];
   for (const p of list || []) if (p && /^[a-z0-9]{4,20}$/.test(p.id)) localPeers[p.id] = { id: p.id, name: String(p.name || 'Android phone').slice(0, 40) };
   const arr = Object.values(localPeers);
-  $('wifi').innerHTML = arr.length
-    ? arr.map(p => '<div class="dev"><span class="nm">' + esc(p.name) + '</span><button class="sm" data-send="' + esc(p.id) + '">Send</button></div>').join('')
-    : '<div class="empty">Looking… Open Beam on the other Android phone on the same Wi-Fi. Transfers go straight between the phones at full Wi-Fi speed — no internet needed.</div>';
+  $('wifi').innerHTML = arr.map((p, i) => {
+    // spread phones around "You" on the radar
+    const ang = (arr.length === 1 ? -30 : -160 + i * (320 / arr.length)) * Math.PI / 180;
+    const left = 'calc(50% + ' + Math.round(Math.cos(ang) * 120) + 'px)', top = 'calc(50% + ' + Math.round(Math.sin(ang) * 78) + 'px)';
+    return '<button class="peer" data-send="' + esc(p.id) + '" style="left:' + left + ';top:' + top + ';animation-delay:' + (i * 0.08) + 's" aria-label="Send to ' + esc(p.name) + '">' +
+      '<span class="av" style="background:' + avColor(p.id) + '">' + esc(initial(p.name)) + '</span><span class="pn">' + esc(p.name) + '</span><span class="go">Tap to send</span></button>';
+  }).join('');
+  $('wifiHint').textContent = arr.length ? 'Tap a phone to send — straight over Wi-Fi, no internet needed.' : 'Looking… Open Beam on the other Android phone on the same Wi-Fi.';
   renderKnown();
 }
-$('wifi').addEventListener('click', e => { const id = e.target.dataset.send; if (id) openLocalSend(id); });
+$('wifi').addEventListener('click', e => { const b = e.target.closest('[data-send]'); if (b) openLocalSend(b.dataset.send); });
 
 async function openLocalSend(id) {
   const p = localPeers[id]; if (!p) return;
