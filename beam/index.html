@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Beam</title>
+<meta name="theme-color" content="#ff4f00">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Beam">
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#15171a;--mut:#6b7078;--line:#e3e5e9;--acc:#ff4f00;--ok:#1a9e5c;--bad:#d33}
+@media (prefers-color-scheme:dark){:root{--bg:#121316;--card:#1d1f24;--ink:#eef0f3;--mut:#9aa0a8;--line:#2c2f36}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px max(48px,env(safe-area-inset-bottom))}
+main{max-width:560px;margin:0 auto}
+h1{font-size:34px;line-height:1.05;margin:8px 0 2px;display:flex;align-items:center;gap:10px}
+h1 img{width:36px;height:36px;border-radius:10px}
+h2{font-size:17px;margin:0 0 10px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.sub{color:var(--mut);margin:0 0 18px}
+.card{background:var(--card);border-radius:18px;padding:18px;margin-bottom:14px;box-shadow:0 1px 3px #0001}
+button,.btn{font:inherit;font-weight:600;border:0;border-radius:12px;min-height:46px;padding:0 16px;cursor:pointer;background:var(--acc);color:#fff;width:100%}
+button.alt{background:transparent;color:var(--ink);border:2px solid var(--line)}
+button.sm{width:auto;min-height:38px;padding:0 12px;font-size:14px}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+button:disabled{opacity:.5;cursor:default}
+input,textarea{font:inherit;font-size:16px;width:100%;border-radius:12px;border:2px solid var(--line);background:transparent;color:var(--ink);padding:10px 12px}
+#codeIn{font-size:28px;letter-spacing:.25em;text-align:center}
+.code{font-size:48px;font-weight:800;letter-spacing:.12em;text-align:center;margin:4px 0}
+.qr{width:200px;height:200px;margin:8px auto;background:#fff;border-radius:12px;padding:8px}
+.qr svg{width:100%;height:100%;display:block}
+.row{display:flex;gap:10px;align-items:center}
+.stack{display:grid;gap:10px}
+.or{text-align:center;color:var(--mut);margin:12px 0;font-size:14px}
+.status{text-align:center;color:var(--mut);font-size:14px;margin-top:8px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--ok);margin-right:6px}
+.dot.off{background:var(--bad)}
+.dev{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;padding:10px 0;border-top:1px solid var(--line)}
+.dev:first-of-type{border-top:0}
+.dev .nm{flex:1 1 140px;font-weight:600;overflow-wrap:break-word}
+.dev label{font-size:13px;color:var(--mut);display:flex;gap:4px;align-items:center;white-space:nowrap}
+.dev input{width:auto}
+.drop{display:block;border:2px dashed var(--line);border-radius:16px;padding:26px 16px;text-align:center;cursor:pointer;transition:border-color .2s,background .2s}
+.drop.over{border-color:var(--acc);background:#ff4f0011}
+.item{display:flex;gap:12px;align-items:center;padding:10px 0;border-top:1px solid var(--line);animation:pop .25s ease-out}
+@keyframes pop{from{opacity:0;transform:translateY(-6px)}}
+.item:first-child{border-top:0}
+.thumb{width:52px;height:52px;object-fit:cover;border-radius:10px;flex:none;background:var(--line);display:grid;place-items:center;font-size:12px;font-weight:700;color:var(--mut);overflow:hidden}
+.item .nm{flex:1;font-size:14px;overflow-wrap:anywhere}
+.meta{color:var(--mut);font-size:13px}
+.bar{height:6px;background:var(--line);border-radius:3px;margin-top:6px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .15s}
+.bar.done i{background:var(--ok)}.bar.fail i{background:var(--bad)}
+.acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.msg{white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px}
+.msg a{color:var(--acc)}
+.emoji{font-size:24px;letter-spacing:2px;white-space:nowrap;flex:none}
+.sec{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px;color:var(--mut);margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.banner{background:var(--acc);color:#fff;border-radius:14px;padding:12px 14px;margin-bottom:14px;font-weight:600}
+.hide{display:none!important}
+.modal{position:fixed;inset:0;background:#0007;display:grid;place-items:center;padding:16px;z-index:9}
+.modal .card{max-width:420px;width:100%;margin:0;animation:pop .2s ease-out}
+.modal ul{padding-left:18px;max-height:200px;overflow:auto;font-size:14px}
+.empty{color:var(--mut);font-size:14px}
+</style>
+</head>
+<body>
+<main>
+<h1><img src="icon-192.png" alt="">Beam</h1>
+<p class="sub">Send photos, files and text between any phones and computers — iPhone, Android, Mac or PC.</p>
+
+<div id="sharedBanner" class="banner hide"></div>
+
+<section id="start">
+  <div class="card">
+    <button id="create">Create a room</button>
+    <div class="or">or enter a code from the other device</div>
+    <div class="row"><input id="codeIn" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="off" aria-label="Room code"><button id="join" class="alt sm" style="min-height:52px">Join</button></div>
+    <div id="startStatus" class="status"></div>
+  </div>
+  <div id="nearbyCard" class="card hide"><h2>Nearby on this Wi-Fi</h2><div id="nearby"></div></div>
+  <div class="card"><h2>My devices</h2><div id="known"><div class="empty">Devices you connect to are remembered here, so next time it's one tap.</div></div></div>
+  <div class="card"><h2>This device</h2><input id="myName" maxlength="40" aria-label="Device name">
+    <details style="margin-top:12px"><summary class="meta" style="cursor:pointer">Server settings</summary>
+      <label class="meta" for="server" style="display:block;margin:10px 0 6px">Beam server address (both devices must use the same one)</label>
+      <input id="server" type="url" inputmode="url" placeholder="https://your-beam.onrender.com" autocomplete="off">
+      <div class="meta" style="margin-top:6px">Leave empty to use the free public server.</div>
+    </details>
+    <div class="status" id="netMode"></div></div>
+  <div id="installCard" class="card hide"><h2>Install Beam</h2><div id="installText" class="meta"></div><button id="installBtn" class="hide" style="margin-top:10px">Install app</button></div>
+</section>
+
+<section id="wait" class="card hide">
+  <div class="status">Scan with the other phone's camera, or enter the code</div>
+  <div id="qr" class="qr"></div>
+  <div id="codeOut" class="code"></div>
+  <div class="stack"><button id="copyLink" class="alt">Copy invite link</button><button id="cancelWait" class="alt">Cancel</button></div>
+  <div class="status">Waiting for the other device…</div>
+</section>
+
+<section id="room" class="hide">
+  <div class="card">
+    <h2><span><span id="dot" class="dot"></span><span id="peerLabel">Connected</span></span><button id="leave" class="alt sm">Leave</button></h2>
+    <label class="drop" id="drop">
+      <strong>Tap to choose photos or files</strong><br><span class="meta">or drop them here · the other device accepts first</span>
+      <input id="files" type="file" multiple class="hide">
+    </label>
+    <div class="row" style="margin-top:10px"><textarea id="textIn" rows="1" placeholder="Send text or a link"></textarea><button id="sendText" class="sm" style="min-height:48px">Send</button></div>
+    <div class="sec"><span>Security code — should match the other screen</span><span id="emoji" class="emoji">…</span></div>
+  </div>
+  <div class="card"><h2>Received <button id="saveAll" class="sm hide">Save all</button></h2><div id="recv"><div class="empty">Nothing yet</div></div></div>
+  <div class="card"><h2>Sent</h2><div id="sent"><div class="empty">Nothing yet</div></div></div>
+  <p class="status">Beam keeps the screen awake during transfers. Keep it open until they finish.</p>
+</section>
+</main>
+
+<div id="modal" class="modal hide"><div class="card"><div id="modalBody"></div><div id="modalActs" class="stack" style="margin-top:14px"></div></div></div>
+
+<script src="config.js"></script>
+<script src="peerjs.min.js"></script>
+<script src="qrcode.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

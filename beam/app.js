@@ -1,0 +1,526 @@
+{
+const $ = id => document.getElementById(id);
+const PREFIX = 'beam-share-v2-';
+const CHUNK = 64 * 1024;
+const ACK_EVERY = 512 * 1024;
+const BIG = 200 * 1024 * 1024; // above this, write to disk where the browser allows
+// native Android app (Capacitor) or plain browser
+const CAP = window.Capacitor;
+const native = !!(CAP && CAP.isNativePlatform && CAP.isNativePlatform());
+const NB = native ? CAP.registerPlugin('Beam') : null;
+const LN = native ? CAP.registerPlugin('LocalNotifications') : null;
+const EMOJI = ['🐶','🐱','🦊','🐼','🐸','🐵','🦁','🐯','🐨','🐷','🐙','🦋','🐢','🐬','🦉','🐝','🍎','🍋','🍉','🍇','🍓','🍒','🥝','🍍','🥕','🌽','🍄','🌵','🌻','🌙','⭐','🔥','⚡','❄️','🌈','☂️','🎈','🎁','🎸','🎲','🚀','✈️','🚲','⛵','🏠','🔑','💡','📚','✏️','📷','⏰','🧲','🧩','🎯','🏀','⚽','🎾','🍩','🍕','🍔','🧁','☕','🥨','🦄'];
+
+// ---------- storage ----------
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('beam.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('beam.' + k, JSON.stringify(v)); } catch {} }
+};
+let deviceId = store.get('id');
+if (!deviceId) { deviceId = Array.from(crypto.getRandomValues(new Uint8Array(8)), b => (b % 36).toString(36)).join(''); store.set('id', deviceId); }
+const guessName = () => { const u = navigator.userAgent; if (window.Capacitor) return 'Android phone'; return /iPhone/.test(u) ? 'iPhone' : /iPad/.test(u) ? 'iPad' : /Android/.test(u) ? 'Android phone' : /Mac/.test(u) ? 'Mac' : /Windows/.test(u) ? 'Windows PC' : 'Computer'; };
+let myName = store.get('name', guessName());
+let known = store.get('known', []); // [{id,name,auto}]
+const SERVER = String(store.get('server', '') || window.BEAM_SERVER || '').trim().replace(/\/+$/, '');
+const apiUrl = p => SERVER ? SERVER + '/' + p : p;
+const linkBase = () => native ? (SERVER ? SERVER + '/' : null) : location.origin + location.pathname;
+
+// ---------- helpers ----------
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const size = b => b < 1e3 ? b + ' B' : b < 1e6 ? (b / 1e3).toFixed(0) + ' KB' : b < 1e9 ? (b / 1e6).toFixed(1) + ' MB' : (b / 1e9).toFixed(2) + ' GB';
+const dur = s => !isFinite(s) ? '' : s < 60 ? Math.ceil(s) + 's' : Math.floor(s / 60) + 'm ' + Math.ceil(s % 60) + 's';
+const rid = () => Math.random().toString(36).slice(2, 10);
+const show = id => { for (const s of ['start', 'wait', 'room']) $(s).classList.toggle('hide', s !== id); if (id === 'start') pollNearby(); };
+const linkify = s => esc(s).replace(/https?:\/\/[^\s<]+/g, u => '<a href="' + u + '" target="_blank" rel="noopener">' + u + '</a>');
+const ext = n => (n.split('.').pop() || 'file').slice(0, 4).toUpperCase();
+
+function modal(html, buttons) {
+  return new Promise(res => {
+    $('modalBody').innerHTML = html;
+    $('modalActs').innerHTML = '';
+    buttons.forEach(([label, val, cls]) => {
+      const b = document.createElement('button'); b.textContent = label; if (cls) b.className = cls;
+      b.onclick = () => { $('modal').classList.add('hide'); res(val); };
+      $('modalActs').appendChild(b);
+    });
+    $('modal').classList.remove('hide');
+  });
+}
+
+// sound + haptics
+let audio;
+document.addEventListener('click', () => { if (!audio) try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch {} }, { once: true });
+function ding() {
+  try { navigator.vibrate && navigator.vibrate(60); } catch {}
+  if (!audio) return;
+  try {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = 880; o.connect(g); g.connect(audio.destination);
+    g.gain.setValueAtTime(0.15, audio.currentTime); g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.25);
+    o.start(); o.stop(audio.currentTime + 0.25);
+  } catch {}
+}
+
+// keep the screen awake while transferring
+let wake = null, active = 0;
+async function busy(d) {
+  active = Math.max(0, active + d);
+  try {
+    if (active && !wake && 'wakeLock' in navigator) { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release', () => { wake = null; }); }
+    else if (!active && wake) { await wake.release(); wake = null; }
+  } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && active) { active--; busy(1); } });
+
+// ---------- network setup ----------
+let serverMode = false, peerOpts = { debug: 1 };
+let mainPeer, codePeer, conn = null, remote = null, joining = null;
+
+async function detectServer() {
+  try {
+    const ctl = new AbortController(); setTimeout(() => ctl.abort(), 3000);
+    if (native && !SERVER) throw 0;
+    const r = await fetch(apiUrl('api/config'), { signal: ctl.signal, cache: 'no-store' });
+    const j = await r.json();
+    if (j.server) {
+      serverMode = true;
+      const u = new URL(j.path, SERVER ? SERVER + '/' : location.href);
+      const secure = u.protocol === 'https:';
+      peerOpts = { debug: 1, host: u.hostname, port: u.port ? +u.port : (secure ? 443 : 80), path: u.pathname, secure };
+    }
+  } catch {}
+  $('netMode').textContent = serverMode ? 'Connected to your Beam server · nearby devices on' : (SERVER ? 'Could not reach that server — using the free public server' : 'Using the free public PeerJS server');
+}
+
+function startMain(tries = 0) {
+  mainPeer = new Peer(PREFIX + 'd-' + deviceId, peerOpts);
+  mainPeer.on('open', () => { $('startStatus').textContent = ''; joinFromHash(); });
+  mainPeer.on('connection', c => incoming(c, false));
+  mainPeer.on('disconnected', () => { setTimeout(() => { try { mainPeer.disconnected && !mainPeer.destroyed && mainPeer.reconnect(); } catch {} }, 1500); });
+  mainPeer.on('error', e => {
+    if (e.type === 'unavailable-id' && tries < 6) { mainPeer.destroy(); $('startStatus').textContent = 'Starting…'; setTimeout(() => startMain(tries + 1), 2500); return; }
+    if (e.type === 'peer-unavailable') { $('startStatus').textContent = joining === 'room' ? 'No room with that code. Check the number.' : 'That device is offline. Open Beam on it and try again.'; joining = null; show('start'); return; }
+    if (e.type === 'unavailable-id') { $('startStatus').textContent = 'Beam is already open in another tab on this device.'; return; }
+    $('startStatus').textContent = 'Connection problem (' + e.type + '). Check your internet.';
+  });
+}
+
+function joinFromHash() {
+  const h = location.hash.slice(1);
+  if (!/^\d{6}$/.test(h) || conn) return;
+  $('codeIn').value = h; history.replaceState(null, '', location.pathname + location.search); join(h);
+}
+window.addEventListener('hashchange', () => { if (mainPeer && mainPeer.open) joinFromHash(); });
+
+function join(code) {
+  if (!/^\d{6}$/.test(code)) { $('startStatus').textContent = 'Enter the 6-digit code'; return; }
+  if (!mainPeer || !mainPeer.open) { $('startStatus').textContent = 'Still starting, try again in a second'; return; }
+  $('startStatus').textContent = 'Connecting…'; joining = 'room';
+  attach(mainPeer.connect(PREFIX + 'r-' + code, { reliable: true, serialization: 'binary', metadata: { id: deviceId, name: myName } }));
+}
+
+function connectTo(id) {
+  if (!mainPeer || !mainPeer.open) { $('startStatus').textContent = 'Still starting, try again in a second'; return; }
+  $('startStatus').textContent = 'Connecting…'; joining = 'device';
+  attach(mainPeer.connect(PREFIX + 'd-' + id, { reliable: true, serialization: 'binary', metadata: { id: deviceId, name: myName } }));
+}
+
+function createRoom(tries = 0) {
+  const code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+  $('startStatus').textContent = 'Creating room…';
+  codePeer = new Peer(PREFIX + 'r-' + code, peerOpts);
+  codePeer.on('open', () => {
+    $('codeOut').textContent = code;
+    const base = linkBase();
+    $('qr').classList.toggle('hide', !base); $('copyLink').classList.toggle('hide', !base);
+    if (base) { try { const q = qrcode(0, 'M'); q.addData(base + '#' + code); q.make(); $('qr').innerHTML = q.createSvgTag({ scalable: true, margin: 2 }); } catch { $('qr').classList.add('hide'); } }
+    $('startStatus').textContent = ''; show('wait');
+  });
+  codePeer.on('connection', c => incoming(c, true));
+  codePeer.on('error', e => {
+    if (e.type === 'unavailable-id' && tries < 5) { codePeer.destroy(); createRoom(tries + 1); }
+    else $('startStatus').textContent = 'Could not create a room (' + e.type + ')';
+  });
+}
+function closeRoom() { if (codePeer) { try { codePeer.destroy(); } catch {} codePeer = null; } }
+
+async function incoming(c, invited) {
+  if (conn) { c.on('open', () => { c.send({ t: 'busy' }); setTimeout(() => c.close(), 500); }); return; }
+  const m = c.metadata || {};
+  const isKnown = known.some(k => k.id === m.id);
+  if (!invited && !isKnown) {
+    const ok = await modal('<h2>' + esc(m.name || 'A device') + ' wants to connect</h2><div class="meta">Only accept devices you recognise.</div>', [['Allow', true], ['Decline', false, 'alt']]);
+    if (!ok || conn) { c.close(); return; }
+  }
+  attach(c);
+}
+
+function attach(c) {
+  conn = c;
+  c.on('open', () => {
+    if (conn !== c) return;
+    joining = null; if (codePeer) { try { codePeer.disconnect(); } catch {} } // free the code, keep this connection
+    c.send({ t: 'hello', id: deviceId, name: myName });
+    $('dot').classList.remove('off'); $('peerLabel').textContent = 'Connected'; $('leave').textContent = 'Leave';
+    show('room'); securityCode(c);
+    keepAlive(true, 'Connected');
+    flushPending();
+  });
+  c.on('data', d => { if (conn === c) onData(d); });
+  const lost = () => {
+    if (conn !== c) return;
+    conn = null; keepAlive(false);
+    if ($('room').classList.contains('hide')) { if (joining) $('startStatus').textContent = 'Could not connect.'; joining = null; return; }
+    $('dot').classList.add('off'); $('peerLabel').textContent = (remote ? remote.name : 'The other device') + ' disconnected'; $('leave').textContent = 'Back';
+    for (const o of Object.values(out)) if (o.state === 'sending' || o.state === 'waiting') failOut(o);
+    for (const f of Object.values(inc)) if (!f.finished) failIn(f, 'Connection lost');
+  };
+  c.on('close', lost); c.on('error', lost);
+}
+
+async function securityCode(c) {
+  $('emoji').textContent = '…';
+  try {
+    const pc = c.peerConnection;
+    const fp = s => ((s || '').match(/a=fingerprint:\S+ (\S+)/) || [])[1] || '';
+    const a = [fp(pc.localDescription && pc.localDescription.sdp), fp(pc.remoteDescription && pc.remoteDescription.sdp)].sort().join('|');
+    const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(a)));
+    $('emoji').textContent = [0, 1, 2, 3].map(i => EMOJI[h[i] % 64]).join('');
+  } catch { $('emoji').textContent = '—'; }
+}
+
+function remember(r) {
+  const k = known.find(x => x.id === r.id);
+  if (k) k.name = r.name; else known.unshift({ id: r.id, name: r.name, auto: false });
+  store.set('known', known); renderKnown();
+}
+
+// ---------- protocol ----------
+const out = {}, inc = {};
+let sendQueue = [], pumping = false;
+const received = [];
+
+function onData(d) {
+  if (!d || typeof d !== 'object') return;
+  switch (d.t) {
+    case 'hello': remote = { id: String(d.id).slice(0, 20), name: String(d.name || 'Device').slice(0, 40) }; $('peerLabel').textContent = 'Connected to ' + remote.name; remember(remote); keepAlive(true, 'Connected to ' + remote.name); break;
+    case 'busy': $('startStatus').textContent = 'That device is busy with another connection.'; break;
+    case 'offer': onOffer(d); break;
+    case 'answer': for (const fid of d.fids || []) { const o = out[fid]; if (!o) continue; if (d.ok) { o.state = 'queued'; o.meta.textContent = 'Starting…'; sendQueue.push(fid); } else { o.state = 'declined'; o.meta.textContent = 'Declined'; o.bar.classList.add('fail'); } } pump(); break;
+    case 'c': onChunk(d); break;
+    case 'end': onEnd(d); break;
+    case 'ack': onAck(d); break;
+    case 'cancel': if (out[d.fid]) cancelOut(out[d.fid], false); if (inc[d.fid]) failIn(inc[d.fid], 'Cancelled by sender'); break;
+    case 'text': addText('recv', String(d.s || '')); ding(); notify((remote ? remote.name : 'Beam') + ' sent a message', String(d.s || '').slice(0, 120)); break;
+  }
+}
+
+function addRow(list, name, bytes, type, file) {
+  const box = $(list); const e = box.querySelector('.empty'); if (e) e.remove();
+  const row = document.createElement('div'); row.className = 'item';
+  row.innerHTML = '<div class="thumb">' + esc(ext(name)) + '</div><div class="nm">' + esc(name) + '<div class="meta"></div><div class="bar"><i></i></div></div><div class="acts"></div>';
+  if (file && (type || '').startsWith('image/')) setThumb(row, file);
+  box.prepend(row);
+  return { row, meta: row.querySelector('.meta'), bar: row.querySelector('.bar'), fill: row.querySelector('.bar i'), acts: row.querySelector('.acts'), size: bytes };
+}
+function setThumb(row, blob) { const img = document.createElement('img'); img.className = 'thumb'; img.alt = ''; img.src = URL.createObjectURL(blob); const ph = row.querySelector('.thumb'); img.onerror = () => img.replaceWith(ph); ph.replaceWith(img); }
+function btn(acts, label, fn, alt) { const b = document.createElement('button'); b.className = 'sm' + (alt ? ' alt' : ''); b.textContent = label; b.onclick = fn; acts.appendChild(b); return b; }
+
+// sending
+function offerFiles(files) {
+  files = Array.from(files).filter(f => f && f.size >= 0);
+  if (!files.length) return;
+  if (!conn || !conn.open) { pending.files.push(...files); showPending(); return; }
+  const fids = [], list = [];
+  for (const file of files) {
+    const fid = rid();
+    const ui = addRow('sent', file.name, file.size, file.type, file);
+    const o = out[fid] = { fid, file, state: 'waiting', ...ui };
+    o.meta.textContent = size(file.size) + ' · waiting for the other device to accept';
+    btn(o.acts, 'Cancel', () => cancelOut(o, true), true);
+    fids.push(fid); list.push({ fid, name: file.name, size: file.size, type: file.type });
+  }
+  conn.send({ t: 'offer', files: list });
+}
+
+function cancelOut(o, tell) {
+  if (['done', 'cancelled', 'declined'].includes(o.state)) return;
+  if (o.state === 'sending') busy(-1);
+  o.state = 'cancelled'; o.meta.textContent = 'Cancelled'; o.bar.classList.add('fail'); o.acts.innerHTML = '';
+  if (tell && conn) conn.send({ t: 'cancel', fid: o.fid });
+}
+function failOut(o) {
+  if (o.state === 'sending') busy(-1);
+  o.state = 'failed'; o.meta.textContent = 'Not delivered'; o.bar.classList.add('fail'); o.acts.innerHTML = '';
+  btn(o.acts, 'Retry', () => { if (!conn) { $('peerLabel').textContent = 'Reconnect first, then retry'; return; } o.row.remove(); delete out[o.fid]; offerFiles([o.file]); });
+}
+
+async function pump() {
+  if (pumping) return; pumping = true;
+  while (sendQueue.length && conn) {
+    const o = out[sendQueue.shift()];
+    if (!o || o.state !== 'queued') continue;
+    o.state = 'sending'; o.t0 = performance.now(); o.delivered = 0; busy(1);
+    o.acts.innerHTML = ''; btn(o.acts, 'Cancel', () => cancelOut(o, true), true);
+    const c = conn;
+    for (let off = 0; off < o.file.size; off += CHUNK) {
+      if (o.state !== 'sending' || conn !== c) break;
+      const b = await o.file.slice(off, off + CHUNK).arrayBuffer();
+      const dc = c.dataChannel;
+      while (dc && dc.bufferedAmount > 2 * 1024 * 1024 && o.state === 'sending' && conn === c) await new Promise(r => setTimeout(r, 20));
+      if (o.state !== 'sending' || conn !== c) break;
+      c.send({ t: 'c', fid: o.fid, b });
+    }
+    if (o.state === 'sending' && conn === c) c.send({ t: 'end', fid: o.fid });
+  }
+  pumping = false;
+}
+
+function onAck(d) {
+  const o = out[d.fid]; if (!o || o.state !== 'sending') return;
+  o.delivered = d.got;
+  const pct = o.size ? 100 * d.got / o.size : 100;
+  o.fill.style.width = pct + '%';
+  const secs = (performance.now() - o.t0) / 1000, rate = d.got / Math.max(secs, 0.001);
+  if (d.done) { o.state = 'done'; busy(-1); o.bar.classList.add('done'); o.meta.textContent = size(o.size) + ' · delivered ✓'; o.acts.innerHTML = ''; }
+  else o.meta.textContent = size(d.got) + ' of ' + size(o.size) + ' · ' + size(rate) + '/s · ' + dur((o.size - d.got) / rate) + ' left';
+}
+
+// receiving
+async function onOffer(d) {
+  const files = (d.files || []).slice(0, 500).map(f => ({ fid: String(f.fid), name: String(f.name || 'file').replace(/[\\/]/g, '_').slice(0, 200), size: Math.max(0, +f.size || 0), type: String(f.type || '') }));
+  const total = files.reduce((a, f) => a + f.size, 0);
+  const who = remote ? remote.name : 'The other device';
+  const k = remote && known.find(x => x.id === remote.id);
+  let ok = !!(k && k.auto), dir = null;
+  if (!ok) {
+    const list = files.slice(0, 50).map(f => '<li>' + esc(f.name) + ' <span class="meta">' + size(f.size) + '</span></li>').join('') + (files.length > 50 ? '<li>…and ' + (files.length - 50) + ' more</li>' : '');
+    const ans = await modal('<h2>' + esc(who) + ' wants to send ' + files.length + ' file' + (files.length > 1 ? 's' : '') + '</h2><div class="meta">' + size(total) + ' total</div><ul>' + list + '</ul>' +
+      (k ? '<label class="meta" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="alwaysOk" style="width:auto"> Always accept from ' + esc(who) + '</label>' : ''),
+      [['Accept', 'yes'], ['Decline', 'no', 'alt']]);
+    ok = ans === 'yes';
+    const al = $('alwaysOk'); if (ok && al && al.checked && k) { k.auto = true; store.set('known', known); renderKnown(); }
+  }
+  if (ok && total > BIG && window.showDirectoryPicker) {
+    try { dir = await window.showDirectoryPicker({ mode: 'readwrite' }); } catch { dir = null; }
+  }
+  if (!conn) return;
+  const group = { left: files.length, n: files.length, who };
+  if (ok) for (const f of files) {
+    const ui = addRow('recv', f.name, f.size, f.type);
+    const r = inc[f.fid] = { info: f, group, parts: [], got: 0, lastAck: 0, finished: false, writer: null, chain: Promise.resolve(), ...ui };
+    r.metaEl = ui.meta; r.metaEl.textContent = size(f.size) + ' · waiting';
+    btn(r.acts, 'Cancel', () => { if (conn) conn.send({ t: 'cancel', fid: f.fid }); failIn(r, 'Cancelled'); }, true);
+    if (native) { try { r.writer = await nativeWriter(f); } catch { r.writer = null; } }
+    else if (dir) { try { const h = await dir.getFileHandle(f.name, { create: true }); r.writer = await h.createWritable(); } catch { r.writer = null; } }
+    busy(1); r.counted = true;
+  }
+  conn.send({ t: 'answer', ok, fids: files.map(f => f.fid) });
+}
+
+function onChunk(d) {
+  const r = inc[d.fid]; if (!r || r.finished) return;
+  const b = d.b instanceof ArrayBuffer ? d.b : (d.b && d.b.buffer) ? d.b : null; if (!b) return;
+  if (r.writer) { const w = r.writer; r.chain = r.chain.then(() => w.write(b)); if (w.native && r.info.size < 15e6 && w.type.startsWith('image/')) r.parts.push(b); } else r.parts.push(b);
+  r.got += b.byteLength;
+  r.fill.style.width = (r.info.size ? 100 * r.got / r.info.size : 100) + '%';
+  r.metaEl.textContent = size(r.got) + ' of ' + size(r.info.size);
+  if (r.got - r.lastAck >= ACK_EVERY && conn) { r.lastAck = r.got; conn.send({ t: 'ack', fid: d.fid, got: r.got }); }
+}
+
+async function onEnd(d) {
+  const r = inc[d.fid]; if (!r || r.finished) return;
+  r.finished = true; if (r.counted) { busy(-1); r.counted = false; }
+  r.acts.innerHTML = ''; r.bar.classList.add('done'); r.fill.style.width = '100%';
+  if (conn) conn.send({ t: 'ack', fid: d.fid, got: r.got, done: true });
+  if (r.writer) {
+    try {
+      await r.chain; const uri = await r.writer.close();
+      if (r.writer.native) {
+        const media = /^(image|video)\//.test(r.writer.type);
+        r.metaEl.textContent = size(r.got) + (media ? ' · saved to Gallery (Beam album) ✓' : ' · saved to Downloads/Beam ✓');
+        if (r.parts.length) { setThumb(r.row, new Blob(r.parts, { type: r.writer.type })); r.parts = []; }
+        btn(r.acts, 'Open', () => NB.open({ uri, type: r.writer.type }).catch(() => {}), true);
+      } else r.metaEl.textContent = size(r.got) + ' · saved to the folder you chose ✓';
+    } catch { r.metaEl.textContent = 'Could not save the file'; r.bar.classList.add('fail'); }
+  } else {
+    const file = new File(r.parts, r.info.name, { type: r.info.type || 'application/octet-stream' });
+    r.parts = [];
+    received.push(file);
+    if ((file.type || '').startsWith('image/')) setThumb(r.row, file);
+    r.metaEl.textContent = size(file.size) + ' · received ✓';
+    btn(r.acts, 'Save', () => saveFiles([file]));
+    $('saveAll').classList.toggle('hide', received.length < 2);
+  }
+  ding();
+  if (r.group && --r.group.left === 0) notify('Received ' + r.group.n + ' file' + (r.group.n > 1 ? 's' : '') + ' from ' + r.group.who, native ? 'Saved to your Gallery' : 'Open Beam to save them');
+}
+
+function failIn(r, why) {
+  if (r.finished) return; r.finished = true; r.parts = [];
+  if (r.counted) { busy(-1); r.counted = false; }
+  if (r.writer) { try { Promise.resolve(r.writer.abort()).catch(() => {}); } catch {} }
+  r.metaEl.textContent = why; r.bar.classList.add('fail'); r.acts.innerHTML = '';
+}
+
+async function saveFiles(files) {
+  try {
+    if (navigator.canShare && navigator.canShare({ files })) { await navigator.share({ files }); return; }
+  } catch (e) { if (e.name === 'AbortError') return; }
+  for (const f of files) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    await new Promise(r => setTimeout(r, 400));
+  }
+}
+
+// text
+function sendText(s) {
+  s = s.trim(); if (!s) return;
+  if (!conn || !conn.open) { pending.text = s; showPending(); return; }
+  conn.send({ t: 'text', s: s.slice(0, 100000) }); addText('sent', s);
+}
+function addText(list, s) {
+  const box = $(list); const e = box.querySelector('.empty'); if (e) e.remove();
+  const row = document.createElement('div'); row.className = 'item';
+  row.innerHTML = '<div class="thumb">TXT</div><div class="nm msg">' + linkify(s) + '</div><div class="acts"></div>';
+  btn(row.querySelector('.acts'), 'Copy', async ev => { try { await navigator.clipboard.writeText(s); ev.target.textContent = 'Copied'; } catch { ev.target.textContent = 'Select text to copy'; } }, true);
+  box.prepend(row);
+}
+
+// ---------- start screen lists ----------
+function renderKnown() {
+  const box = $('known');
+  if (!known.length) { box.innerHTML = '<div class="empty">Devices you connect to are remembered here, so next time it\'s one tap.</div>'; return; }
+  box.innerHTML = known.map((k, i) => '<div class="dev"><span class="nm">' + esc(k.name) + '</span><label><input type="checkbox" data-auto="' + i + '"' + (k.auto ? ' checked' : '') + '> auto-accept</label><button class="sm" data-go="' + i + '">Connect</button><button class="sm alt" data-del="' + i + '" aria-label="Forget ' + esc(k.name) + '">✕</button></div>').join('');
+}
+$('known').addEventListener('click', e => {
+  const t = e.target;
+  if (t.dataset.go) connectTo(known[+t.dataset.go].id);
+  if (t.dataset.del) { known.splice(+t.dataset.del, 1); store.set('known', known); renderKnown(); }
+});
+$('known').addEventListener('change', e => { const t = e.target; if (t.dataset.auto) { known[+t.dataset.auto].auto = t.checked; store.set('known', known); } });
+
+let nearbyTimer = null;
+async function pollNearby() {
+  clearTimeout(nearbyTimer);
+  if (!serverMode || $('start').classList.contains('hide')) return;
+  try {
+    const r = await fetch(apiUrl('api/hello'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: deviceId, name: myName }) });
+    const j = await r.json(); const list = (j.nearby || []);
+    $('nearbyCard').classList.toggle('hide', !list.length);
+    $('nearby').innerHTML = list.map(n => '<div class="dev"><span class="nm">' + esc(n.name) + '</span><button class="sm" data-id="' + esc(n.id) + '">Connect</button></div>').join('');
+  } catch {}
+  nearbyTimer = setTimeout(pollNearby, 4000);
+}
+$('nearby').addEventListener('click', e => { const id = e.target.dataset.id; if (id && /^[a-z0-9]+$/.test(id)) connectTo(id); });
+
+// ---------- shared from Android share sheet ----------
+let pending = { files: [], text: '' };
+function showPending() {
+  const n = pending.files.length;
+  const parts = []; if (n) parts.push(n + ' file' + (n > 1 ? 's' : '')); if (pending.text) parts.push('some text');
+  $('sharedBanner').textContent = parts.join(' and ') + ' ready to send — connect to a device and they go automatically.';
+  $('sharedBanner').classList.toggle('hide', !parts.length);
+}
+async function loadShared() {
+  if (!new URLSearchParams(location.search).has('shared')) return;
+  history.replaceState(null, '', location.pathname);
+  try {
+    const cache = await caches.open('beam-shared');
+    for (const req of await cache.keys()) {
+      const res = await cache.match(req);
+      if (req.url.endsWith('/shared/text')) pending.text = await res.text();
+      else { const blob = await res.blob(); pending.files.push(new File([blob], decodeURIComponent(res.headers.get('x-name') || 'file'), { type: blob.type })); }
+      await cache.delete(req);
+    }
+  } catch {}
+  showPending();
+}
+
+// ---------- install ----------
+let installEvt = null;
+const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('installCard').classList.remove('hide'); $('installBtn').classList.remove('hide'); $('installText').textContent = 'Get a home-screen icon and "Share → Beam" from your gallery.'; });
+$('installBtn').onclick = async () => { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice; installEvt = null; $('installCard').classList.add('hide'); };
+if (!native && !standalone && /iPhone|iPad/.test(navigator.userAgent)) { $('installCard').classList.remove('hide'); $('installText').textContent = 'In Safari, tap the Share button, then "Add to Home Screen".'; }
+if (!native && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+// ---------- UI wiring ----------
+$('myName').value = myName;
+$('myName').addEventListener('change', () => { myName = $('myName').value.trim().slice(0, 40) || guessName(); $('myName').value = myName; store.set('name', myName); });
+$('create').onclick = () => createRoom();
+$('join').onclick = () => join($('codeIn').value.trim());
+$('codeIn').addEventListener('keydown', e => { if (e.key === 'Enter') join($('codeIn').value.trim()); });
+$('cancelWait').onclick = () => { closeRoom(); show('start'); };
+$('copyLink').onclick = async () => {
+  const link = linkBase() + '#' + $('codeOut').textContent;
+  try { await navigator.clipboard.writeText(link); $('copyLink').textContent = 'Link copied'; } catch { $('copyLink').textContent = link; }
+  setTimeout(() => { $('copyLink').textContent = 'Copy invite link'; }, 2500);
+};
+$('files').onchange = e => { offerFiles(e.target.files); e.target.value = ''; };
+const drop = $('drop');
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); offerFiles(e.dataTransfer.files); });
+$('sendText').onclick = () => { sendText($('textIn').value); $('textIn').value = ''; };
+$('textIn').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('sendText').click(); } });
+$('saveAll').onclick = () => saveFiles(received.slice());
+$('leave').onclick = () => {
+  const c = conn; conn = null; keepAlive(false); try { c && c.close(); } catch {}
+  for (const o of Object.values(out)) if (o.state === 'sending' || o.state === 'waiting' || o.state === 'queued') failOut(o);
+  for (const f of Object.values(inc)) if (!f.finished) failIn(f, 'Left the room');
+  closeRoom(); $('startStatus').textContent = ''; show('start');
+};
+
+// ---------- native helpers ----------
+const MIME = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic', heif: 'image/heif', dng: 'image/x-adobe-dng', mp4: 'video/mp4', mov: 'video/quicktime', m4v: 'video/mp4', '3gp': 'video/3gpp', webm: 'video/webm', mkv: 'video/x-matroska' };
+const typeOf = f => f.type || MIME[(f.name.split('.').pop() || '').toLowerCase()] || 'application/octet-stream';
+function b64(buf) {
+  const u = new Uint8Array(buf); let s = '';
+  for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+async function nativeWriter(f) {
+  const type = typeOf(f);
+  const { handle } = await NB.saveStart({ name: f.name, type });
+  return { native: true, type, write: b => NB.saveChunk({ handle, data: b64(b) }), close: async () => (await NB.saveEnd({ handle })).uri, abort: () => NB.saveAbort({ handle }) };
+}
+function keepAlive(on, text) { if (NB) NB.keepAlive({ on, text: text || 'Connected' }).catch(() => {}); }
+let noteId = 1;
+function notify(title, body) {
+  if (!LN || !document.hidden) return;
+  LN.schedule({ notifications: [{ id: noteId++, title, body, smallIcon: 'ic_stat_beam', iconColor: '#FF4F00' }] }).catch(() => {});
+}
+function flushPending() {
+  if (!conn || !conn.open || (!pending.files.length && !pending.text)) return;
+  const f = pending.files, t = pending.text; pending = { files: [], text: '' };
+  $('sharedBanner').classList.add('hide');
+  if (f.length) offerFiles(f); if (t) sendText(t);
+}
+async function takeShared(d) {
+  if (!d) return;
+  for (const f of d.files || []) {
+    try { const blob = await (await fetch(CAP.convertFileSrc(f.path))).blob(); pending.files.push(new File([blob], f.name, { type: f.type || blob.type })); } catch {}
+  }
+  if (d.text) pending.text = d.text;
+  if ((d.files || []).length) NB.clearShared().catch(() => {});
+  if (conn && conn.open) flushPending(); else { showPending(); if (!$('start').classList.contains('hide')) $('startStatus').textContent = 'Connect to a device to send.'; }
+}
+if (native) {
+  document.documentElement.classList.add('native');
+  NB.addListener('shared', takeShared);
+  NB.getShared().then(takeShared).catch(() => {});
+  LN.requestPermissions().catch(() => {});
+}
+
+// server setting
+$('server').value = SERVER;
+$('server').addEventListener('change', () => { store.set('server', $('server').value.trim()); location.reload(); });
+
+window.beamDebug = { received, out, inc, get conn() { return conn; } };
+
+renderKnown();
+loadShared();
+detectServer().then(() => { startMain(); pollNearby(); });
+}
