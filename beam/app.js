@@ -94,14 +94,14 @@ async function detectServer() {
 
 function startMain(tries = 0) {
   mainPeer = new Peer(PREFIX + 'd-' + deviceId, peerOpts);
-  mainPeer.on('open', () => { $('startStatus').textContent = ''; joinFromHash(); });
+  mainPeer.on('open', () => { $('startStatus').textContent = ''; online(true); joinFromHash(); });
   mainPeer.on('connection', c => incoming(c, false));
-  mainPeer.on('disconnected', () => { setTimeout(() => { try { mainPeer.disconnected && !mainPeer.destroyed && mainPeer.reconnect(); } catch {} }, 1500); });
+  mainPeer.on('disconnected', () => { online(false); setTimeout(() => { try { mainPeer.disconnected && !mainPeer.destroyed && mainPeer.reconnect(); } catch {} }, 1500); });
   mainPeer.on('error', e => {
     if (e.type === 'unavailable-id' && tries < 6) { mainPeer.destroy(); $('startStatus').textContent = 'Starting…'; setTimeout(() => startMain(tries + 1), 2500); return; }
     if (e.type === 'peer-unavailable') { $('startStatus').textContent = joining === 'room' ? 'No room with that code. Check the number.' : 'That device is offline. Open Beam on it and try again.'; joining = null; show('start'); return; }
     if (e.type === 'unavailable-id') { $('startStatus').textContent = 'Beam is already open in another tab on this device.'; return; }
-    $('startStatus').textContent = 'Connection problem (' + e.type + '). Check your internet.';
+    online(false); $('startStatus').textContent = 'Connection problem (' + e.type + '). Check your internet.';
   });
 }
 
@@ -112,17 +112,39 @@ function joinFromHash() {
 }
 window.addEventListener('hashchange', () => { if (mainPeer && mainPeer.open) joinFromHash(); });
 
+function online(on) {
+  const base = serverMode ? 'your Beam server' : 'the free public server';
+  $('netMode').textContent = (on ? '● Online via ' : '○ Not connected to ') + base;
+  $('netMode').style.color = on ? 'var(--ok)' : 'var(--bad)';
+}
+
 function join(code) {
   if (!/^\d{6}$/.test(code)) { $('startStatus').textContent = 'Enter the 6-digit code'; return; }
   if (!mainPeer || !mainPeer.open) { $('startStatus').textContent = 'Still starting, try again in a second'; return; }
   $('startStatus').textContent = 'Connecting…'; joining = 'room';
-  attach(mainPeer.connect(PREFIX + 'r-' + code, { reliable: true, serialization: 'binary', metadata: { id: deviceId, name: myName } }));
+  watch(attach(mainPeer.connect(PREFIX + 'r-' + code, { reliable: true, serialization: 'binary', metadata: { id: deviceId, name: myName } })));
+}
+
+// Give up after 25s with a clear reason instead of spinning forever.
+function watch(c) {
+  if (!c) return;
+  const t0 = Date.now();
+  const tick = setInterval(() => {
+    if (conn !== c || c.open) { clearInterval(tick); return; }
+    const ice = c.peerConnection ? c.peerConnection.iceConnectionState : 'waiting';
+    const secs = Math.round((Date.now() - t0) / 1000);
+    if (secs < 25) { $('startStatus').textContent = (ice === 'waiting' ? 'Finding the other phone…' : 'Found it — opening a direct link (' + ice + ')…') + ' ' + secs + 's'; return; }
+    clearInterval(tick); conn = null; joining = null; try { c.close(); } catch {}
+    $('startStatus').textContent = ice === 'waiting'
+      ? 'The other phone did not answer. Check the code, and keep Beam open on its screen.'
+      : 'Found the other phone but could not link up (' + ice + '). Put both phones on the same Wi-Fi and try again.';
+  }, 1000);
 }
 
 function connectTo(id) {
   if (!mainPeer || !mainPeer.open) { $('startStatus').textContent = 'Still starting, try again in a second'; return; }
   $('startStatus').textContent = 'Connecting…'; joining = 'device';
-  attach(mainPeer.connect(PREFIX + 'd-' + id, { reliable: true, serialization: 'binary', metadata: { id: deviceId, name: myName } }));
+  watch(attach(mainPeer.connect(PREFIX + 'd-' + id, { reliable: true, serialization: 'binary', metadata: { id: deviceId, name: myName } })));
 }
 
 function createRoom(tries = 0) {
@@ -157,6 +179,7 @@ async function incoming(c, invited) {
 
 function attach(c) {
   conn = c;
+  if (!$('wait').classList.contains('hide')) $('waitStatus').textContent = 'Phone found — connecting…';
   c.on('open', () => {
     if (conn !== c) return;
     joining = null; if (codePeer) { try { codePeer.disconnect(); } catch {} } // free the code, keep this connection
@@ -176,6 +199,7 @@ function attach(c) {
     for (const f of Object.values(inc)) if (!f.finished) failIn(f, 'Connection lost');
   };
   c.on('close', lost); c.on('error', lost);
+  return c;
 }
 
 async function securityCode(c) {
